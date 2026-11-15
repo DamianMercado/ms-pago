@@ -27,7 +27,7 @@ public class PagoController {
 
     @GetMapping
     @PreAuthorize("hasAnyRole('ADMIN','VENDEDOR_SUPERVISOR','CAJERO')")
-        public ResponseEntity<List<PagoResponse>> listarPagos(
+    public ResponseEntity<List<PagoResponse>> listarPagos(
             @RequestParam(required = false) MetodoPago metodo
     ) {
         return ResponseEntity.ok(pagoService.listarPagos(metodo));
@@ -35,31 +35,31 @@ public class PagoController {
 
     @GetMapping("/{id}")
     @PreAuthorize("hasAnyRole('ADMIN','VENDEDOR_SUPERVISOR','VENDEDOR','CAJERO')")
-        public ResponseEntity<PagoResponse> obtenerPorId(@PathVariable Long id) {
+    public ResponseEntity<PagoResponse> obtenerPorId(@PathVariable Long id) {
         return ResponseEntity.ok(pagoService.obtenerPagoPorId(id));
     }
 
     @GetMapping("/venta/{ventaId}")
     @PreAuthorize("hasAnyRole('ADMIN','VENDEDOR_SUPERVISOR','VENDEDOR','CAJERO')")
-        public ResponseEntity<List<PagoResponse>> obtenerPorVentaId(@PathVariable Long ventaId) {
+    public ResponseEntity<List<PagoResponse>> obtenerPorVentaId(@PathVariable Long ventaId) {
         return ResponseEntity.ok(pagoService.obtenerPagosPorVentaId(ventaId));
     }
 
     @GetMapping("/comprobante/{numeroComprobante}")
     @PreAuthorize("hasAnyRole('ADMIN','VENDEDOR_SUPERVISOR','VENDEDOR','CAJERO')")
-        public ResponseEntity<PagoResponse> obtenerPorComprobante(@PathVariable String numeroComprobante) {
+    public ResponseEntity<PagoResponse> obtenerPorComprobante(@PathVariable String numeroComprobante) {
         return ResponseEntity.ok(pagoService.obtenerPagoPorComprobante(numeroComprobante));
     }
 
     @GetMapping("/cliente/{rut}")
-    @PreAuthorize("hasAnyRole('ADMIN','VENDEDOR_SUPERVISOR','VENDEDOR','CAJERO') or #rut == authentication.name")
-        public ResponseEntity<List<PagoResponse>> obtenerPorCliente(@PathVariable String rut) {
+    @PreAuthorize("hasAnyRole('ADMIN','VENDEDOR_SUPERVISOR','VENDEDOR','CAJERO') or #rut.equalsIgnoreCase(authentication.name)")
+    public ResponseEntity<List<PagoResponse>> obtenerPorCliente(@PathVariable String rut) {
         return ResponseEntity.ok(pagoService.obtenerPagosPorCliente(rut));
     }
 
     @PostMapping
-    @PreAuthorize("hasAnyRole('ADMIN','VENDEDOR_SUPERVISOR','VENDEDOR','CAJERO')")
-        public ResponseEntity<PagoResponse> crearPago(
+    @PreAuthorize("hasAnyRole('ADMIN','VENDEDOR_SUPERVISOR','CAJERO')")
+    public ResponseEntity<PagoResponse> crearPago(
             @Valid @RequestBody PagoRequest request,
             Authentication authentication
     ) {
@@ -70,7 +70,7 @@ public class PagoController {
 
     @PatchMapping("/{id}/anular")
     @PreAuthorize("hasAnyRole('ADMIN','VENDEDOR_SUPERVISOR')")
-        public ResponseEntity<PagoResponse> anularPago(
+    public ResponseEntity<PagoResponse> anularPago(
             @PathVariable Long id,
             @Valid @RequestBody AnularPagoRequest request
     ) {
@@ -79,7 +79,7 @@ public class PagoController {
 
     @GetMapping("/resumen")
     @PreAuthorize("hasAnyRole('ADMIN','VENDEDOR_SUPERVISOR')")
-        public ResponseEntity<ResumenCajaResponse> obtenerResumenCaja(
+    public ResponseEntity<ResumenCajaResponse> obtenerResumenCaja(
             @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate fecha
     ) {
         return ResponseEntity.ok(pagoService.obtenerResumenCaja(fecha));

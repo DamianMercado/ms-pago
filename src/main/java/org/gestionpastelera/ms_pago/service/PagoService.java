@@ -1,8 +1,5 @@
 package org.gestionpastelera.ms_pago.service;
 
-import org.springframework.http.HttpStatus;
-import org.springframework.web.server.ResponseStatusException;
-
 import feign.FeignException;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -18,8 +15,11 @@ import org.gestionpastelera.ms_pago.enums.MetodoPago;
 import org.gestionpastelera.ms_pago.mapper.PagoMapper;
 import org.gestionpastelera.ms_pago.model.Pago;
 import org.gestionpastelera.ms_pago.repository.PagoRepository;
+import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.web.server.ResponseStatusException;
 
 import java.math.BigDecimal;
 import java.time.LocalDate;
@@ -37,6 +37,7 @@ public class PagoService {
     private final PagoRepository pagoRepository;
     private final PagoMapper pagoMapper;
     private final VentaClient ventaClient;
+    private final TransactionTemplate transactionTemplate;
 
     private static final Pattern MESSAGE_PATTERN = Pattern.compile("\"message\"\\s*:\\s*\"([^\"]*)\"");
 
@@ -61,9 +62,6 @@ public class PagoService {
     @Transactional(readOnly = true)
     public List<PagoResponse> obtenerPagosPorVentaId(Long ventaId) {
         List<Pago> pagos = pagoRepository.findByVentaId(ventaId);
-        if (pagos.isEmpty()) {
-            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "No se encontraron pagos asociados a la venta #" + ventaId);
-        }
         return pagoMapper.toResponseList(pagos);
     }
 
@@ -80,15 +78,8 @@ public class PagoService {
         return pagoMapper.toResponseList(pagos);
     }
 
-    @Transactional
     public PagoResponse crearPago(PagoRequest request, String cajeroRut) {
-        // Validar que no exista un pago activo (PAGADO) para esta venta
-        Optional<Pago> pagoExistente = pagoRepository.findByVentaIdAndEstadoPago(request.getVentaId(), EstadoPago.PAGADO);
-        if (pagoExistente.isPresent()) {
-            throw new ResponseStatusException(HttpStatus.CONFLICT, "Ya existe un pago completado para la venta #" + request.getVentaId());
-        }
-
-        // Obtener venta remota desde ms-venta
+        // Consultar venta en ms-venta
         VentaClientResponse venta;
         try {
             venta = ventaClient.obtenerVentaPorId(request.getVentaId());
@@ -100,7 +91,6 @@ public class PagoService {
             throw new ResponseStatusException(HttpStatus.NOT_FOUND, "No se encontró la venta con ID: " + request.getVentaId());
         }
 
-        // Exigir estado PENDIENTE_PAGO
         if (!"PENDIENTE_PAGO".equalsIgnoreCase(venta.getEstadoVenta())) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, String.format(
                     "Solo se pueden registrar pagos para ventas en estado PENDIENTE_PAGO. El estado actual de la venta #%d es %s",
@@ -108,7 +98,6 @@ public class PagoService {
             ));
         }
 
-        // Exigir monto exacto
         if (request.getMonto().compareTo(venta.getTotalVenta()) != 0) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, String.format(
                     "El monto pagado ($%s) no coincide con el total requerido de la venta ($%s)",
@@ -116,45 +105,55 @@ public class PagoService {
             ));
         }
 
-        // Generar número de comprobante único: CMP-yyyyMMdd-XXXXXXXX
-        String fechaStr = LocalDate.now().format(DateTimeFormatter.ofPattern("yyyyMMdd"));
-        String uuidStr = UUID.randomUUID().toString().replace("-", "").substring(0, 8).toUpperCase();
-        String numeroComprobante = "CMP-" + fechaStr + "-" + uuidStr;
+        // Registrar pago y actualizar venta
+        return transactionTemplate.execute(status -> {
+            if (pagoRepository.existsByVentaIdAndEstadoPago(request.getVentaId(), EstadoPago.PAGADO)) {
+                throw new ResponseStatusException(HttpStatus.CONFLICT, "Ya existe un pago completado para la venta #" + request.getVentaId());
+            }
 
-        Pago pago = Pago.builder()
-                .ventaId(request.getVentaId())
-                .clienteRut(venta.getClienteRut())
-                .clienteNombre(venta.getClienteNombre())
-                .monto(request.getMonto())
-                .metodoPago(request.getMetodoPago())
-                .estadoPago(EstadoPago.PAGADO)
-                .numeroComprobante(numeroComprobante)
-                .cajeroRut(cajeroRut)
-                .fechaPago(LocalDateTime.now())
-                .notas(request.getNotas() != null ? request.getNotas().trim() : null)
-                .build();
+            // Generar comprobante único
+            String fechaStr = LocalDate.now().format(DateTimeFormatter.ofPattern("yyyyMMdd"));
+            String numeroComprobante;
+            do {
+                String uuidStr = UUID.randomUUID().toString().replace("-", "").substring(0, 12).toUpperCase();
+                numeroComprobante = "CMP-" + fechaStr + "-" + uuidStr;
+            } while (pagoRepository.findByNumeroComprobante(numeroComprobante).isPresent());
 
-        Pago pagoGuardado = pagoRepository.save(pago);
+            Pago pago = Pago.builder()
+                    .ventaId(request.getVentaId())
+                    .clienteRut(venta.getClienteRut())
+                    .clienteNombre(venta.getClienteNombre())
+                    .monto(request.getMonto())
+                    .metodoPago(request.getMetodoPago())
+                    .estadoPago(EstadoPago.PAGADO)
+                    .numeroComprobante(numeroComprobante)
+                    .cajeroRut(cajeroRut)
+                    .fechaPago(LocalDateTime.now())
+                    .notas(request.getNotas() != null ? request.getNotas().trim() : null)
+                    .build();
 
-        // Actualizar estado de la venta a PAGADA en ms-venta (si falla, rollback del pago)
-        try {
-            ventaClient.actualizarEstadoVenta(
-                    request.getVentaId(),
-                    ActualizarEstadoVentaClientRequest.builder().estado("PAGADA").build()
-            );
-        } catch (FeignException e) {
-            throw translateFeignException(e, "actualizar estado de venta");
-        }
+            Pago pagoGuardado = pagoRepository.save(pago);
 
-        log.info("Pago #{} registrado exitosamente para la venta #{} con comprobante {}",
-                pagoGuardado.getId(), request.getVentaId(), numeroComprobante);
+            // Marcar venta como pagada
+            try {
+                ventaClient.actualizarEstadoVenta(
+                        request.getVentaId(),
+                        ActualizarEstadoVentaClientRequest.builder().estado("PAGADA").build()
+                );
+            } catch (FeignException e) {
+                throw translateFeignException(e, "actualizar estado de venta");
+            }
 
-        return pagoMapper.toResponse(pagoGuardado);
+            log.info("Pago #{} registrado exitosamente para la venta #{} con comprobante {}",
+                    pagoGuardado.getId(), request.getVentaId(), numeroComprobante);
+
+            return pagoMapper.toResponse(pagoGuardado);
+        });
     }
 
     @Transactional
     public PagoResponse anularPago(Long id, AnularPagoRequest request) {
-        Pago pago = pagoRepository.findById(id)
+        Pago pago = pagoRepository.findByIdConLock(id)
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "No se encontró el pago con ID: " + id));
 
         if (pago.getEstadoPago() == EstadoPago.ANULADO) {
@@ -167,7 +166,7 @@ public class PagoService {
 
         Pago pagoActualizado = pagoRepository.save(pago);
 
-        // Revertir estado de la venta a PENDIENTE_PAGO en ms-venta
+        // Revertir estado de venta
         try {
             ventaClient.actualizarEstadoVenta(
                     pago.getVentaId(),

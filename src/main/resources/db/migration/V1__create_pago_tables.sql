@@ -16,3 +16,5 @@ CREATE TABLE pago (
 
 CREATE INDEX idx_pago_venta_id ON pago (venta_id);
 CREATE INDEX idx_pago_cliente_rut ON pago (cliente_rut);
+CREATE INDEX idx_pago_estado_fecha ON pago(estado_pago, fecha_pago);
+CREATE INDEX idx_pago_venta_estado ON pago(venta_id, estado_pago);

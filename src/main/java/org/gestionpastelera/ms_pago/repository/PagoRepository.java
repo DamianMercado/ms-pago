@@ -1,9 +1,11 @@
 package org.gestionpastelera.ms_pago.repository;
 
+import jakarta.persistence.LockModeType;
 import org.gestionpastelera.ms_pago.enums.EstadoPago;
 import org.gestionpastelera.ms_pago.enums.MetodoPago;
 import org.gestionpastelera.ms_pago.model.Pago;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Lock;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 import org.springframework.stereotype.Repository;
@@ -15,7 +17,11 @@ import java.util.Optional;
 @Repository
 public interface PagoRepository extends JpaRepository<Pago, Long> {
 
-    Optional<Pago> findByVentaIdAndEstadoPago(Long ventaId, EstadoPago estadoPago);
+    boolean existsByVentaIdAndEstadoPago(Long ventaId, EstadoPago estadoPago);
+
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("SELECT p FROM Pago p WHERE p.id = :id")
+    Optional<Pago> findByIdConLock(@Param("id") Long id);
 
     List<Pago> findByVentaId(Long ventaId);
 
