@@ -12,9 +12,11 @@ import org.gestionpastelera.ms_pago.dto.response.PagoResponse;
 import org.gestionpastelera.ms_pago.dto.response.ResumenCajaResponse;
 import org.gestionpastelera.ms_pago.enums.EstadoPago;
 import org.gestionpastelera.ms_pago.enums.MetodoPago;
+import org.gestionpastelera.ms_pago.event.SqsEventPublisher;
 import org.gestionpastelera.ms_pago.mapper.PagoMapper;
 import org.gestionpastelera.ms_pago.model.Pago;
 import org.gestionpastelera.ms_pago.repository.PagoRepository;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -38,6 +40,7 @@ public class PagoService {
     private final PagoMapper pagoMapper;
     private final VentaClient ventaClient;
     private final TransactionTemplate transactionTemplate;
+    private final SqsEventPublisher sqsEventPublisher;
 
     private static final Pattern MESSAGE_PATTERN = Pattern.compile("\"message\"\\s*:\\s*\"([^\"]*)\"");
 
@@ -74,7 +77,7 @@ public class PagoService {
 
     @Transactional(readOnly = true)
     public List<PagoResponse> obtenerPagosPorCliente(String clienteRut) {
-        List<Pago> pagos = pagoRepository.findByClienteRutOrderByFechaPagoDesc(clienteRut);
+        List<Pago> pagos = pagoRepository.findByClienteRutOrderByFechaPagoDesc(clienteRut.trim().toUpperCase());
         return pagoMapper.toResponseList(pagos);
     }
 
@@ -105,50 +108,94 @@ public class PagoService {
             ));
         }
 
-        // Registrar pago y actualizar venta
-        return transactionTemplate.execute(status -> {
-            if (pagoRepository.existsByVentaIdAndEstadoPago(request.getVentaId(), EstadoPago.PAGADO)) {
-                throw new ResponseStatusException(HttpStatus.CONFLICT, "Ya existe un pago completado para la venta #" + request.getVentaId());
-            }
+        // TX1: Registrar pago de forma atómica (uq_pago_venta_activa evita doble pago concurrente)
+        PagoResponse pagoResponse;
+        try {
+            pagoResponse = transactionTemplate.execute(status -> {
+                if (pagoRepository.existsByVentaIdAndEstadoPago(request.getVentaId(), EstadoPago.PAGADO)) {
+                    throw new ResponseStatusException(HttpStatus.CONFLICT, "Ya existe un pago completado para la venta #" + request.getVentaId());
+                }
 
-            // Generar comprobante único
-            String fechaStr = LocalDate.now().format(DateTimeFormatter.ofPattern("yyyyMMdd"));
-            String numeroComprobante;
-            do {
-                String uuidStr = UUID.randomUUID().toString().replace("-", "").substring(0, 12).toUpperCase();
-                numeroComprobante = "CMP-" + fechaStr + "-" + uuidStr;
-            } while (pagoRepository.findByNumeroComprobante(numeroComprobante).isPresent());
+                String fechaStr = LocalDate.now().format(DateTimeFormatter.ofPattern("yyyyMMdd"));
+                String numeroComprobante;
+                do {
+                    String uuidStr = UUID.randomUUID().toString().replace("-", "").substring(0, 12).toUpperCase();
+                    numeroComprobante = "CMP-" + fechaStr + "-" + uuidStr;
+                } while (pagoRepository.findByNumeroComprobante(numeroComprobante).isPresent());
 
-            Pago pago = Pago.builder()
-                    .ventaId(request.getVentaId())
-                    .clienteRut(venta.getClienteRut())
-                    .clienteNombre(venta.getClienteNombre())
-                    .monto(request.getMonto())
-                    .metodoPago(request.getMetodoPago())
-                    .estadoPago(EstadoPago.PAGADO)
-                    .numeroComprobante(numeroComprobante)
-                    .cajeroRut(cajeroRut)
-                    .fechaPago(LocalDateTime.now())
-                    .notas(request.getNotas() != null ? request.getNotas().trim() : null)
-                    .build();
+                Pago pago = Pago.builder()
+                        .ventaId(request.getVentaId())
+                        .ventaIdActiva(request.getVentaId())
+                        .clienteRut(venta.getClienteRut())
+                        .clienteNombre(venta.getClienteNombre())
+                        .monto(request.getMonto())
+                        .metodoPago(request.getMetodoPago())
+                        .estadoPago(EstadoPago.PAGADO)
+                        .numeroComprobante(numeroComprobante)
+                        .cajeroRut(cajeroRut)
+                        .fechaPago(LocalDateTime.now())
+                        .notas(request.getNotas() != null ? request.getNotas().trim() : null)
+                        .build();
 
-            Pago pagoGuardado = pagoRepository.save(pago);
+                Pago pagoGuardado = pagoRepository.save(pago);
+                return pagoMapper.toResponse(pagoGuardado);
+            });
+        } catch (DataIntegrityViolationException e) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Ya existe un pago completado para la venta #" + request.getVentaId());
+        }
 
-            // Marcar venta como pagada
-            try {
-                ventaClient.actualizarEstadoVenta(
-                        request.getVentaId(),
-                        ActualizarEstadoVentaClientRequest.builder().estado("PAGADA").build()
-                );
-            } catch (FeignException e) {
-                throw translateFeignException(e, "actualizar estado de venta");
-            }
+        if (pagoResponse == null) {
+            throw new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR, "No se pudo registrar el pago");
+        }
 
-            log.info("Pago #{} registrado exitosamente para la venta #{} con comprobante {}",
-                    pagoGuardado.getId(), request.getVentaId(), numeroComprobante);
+        // Actualizar venta fuera de la transacción JPA con compensación si falla
+        try {
+            ventaClient.actualizarEstadoVenta(
+                    request.getVentaId(),
+                    ActualizarEstadoVentaClientRequest.builder().estado("PAGADA").build()
+            );
+        } catch (FeignException e) {
+            compensarPagoFallido(pagoResponse.getId());
+            throw translateFeignException(e, "actualizar estado de venta");
+        } catch (RuntimeException e) {
+            compensarPagoFallido(pagoResponse.getId());
+            throw e;
+        }
 
-            return pagoMapper.toResponse(pagoGuardado);
-        });
+        log.info("Pago #{} registrado exitosamente para la venta #{} con comprobante {}",
+                pagoResponse.getId(), request.getVentaId(), pagoResponse.getNumeroComprobante());
+
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("pagoId", pagoResponse.getId());
+        payload.put("ventaId", pagoResponse.getVentaId());
+        payload.put("numeroComprobante", pagoResponse.getNumeroComprobante());
+        payload.put("clienteRut", pagoResponse.getClienteRut());
+        payload.put("clienteNombre", pagoResponse.getClienteNombre());
+        payload.put("monto", pagoResponse.getMonto());
+        payload.put("metodoPago", pagoResponse.getMetodoPago() != null ? pagoResponse.getMetodoPago().name() : "");
+        payload.put("cajeroRut", cajeroRut);
+        payload.put("fechaPago", pagoResponse.getFechaPago() != null ? pagoResponse.getFechaPago().toString() : LocalDateTime.now().toString());
+        if (pagoResponse.getNotas() != null) {
+            payload.put("notas", pagoResponse.getNotas());
+        }
+        sqsEventPublisher.publicarEvento("PAGO_COMPLETADO", payload);
+
+        return pagoResponse;
+    }
+
+    private void compensarPagoFallido(Long pagoId) {
+        try {
+            transactionTemplate.executeWithoutResult(status -> pagoRepository.findByIdConLock(pagoId).ifPresent(p -> {
+                p.setEstadoPago(EstadoPago.ANULADO);
+                p.setVentaIdActiva(null);
+                p.setFechaAnulacion(LocalDateTime.now());
+                p.setMotivoAnulacion("Rollback automático por error al sincronizar venta");
+                pagoRepository.save(p);
+            }));
+            log.warn("Compensación ejecutada: pago #{} revertido tras fallo al actualizar venta", pagoId);
+        } catch (Exception ex) {
+            log.error("Error al compensar pago #{}: {}", pagoId, ex.getMessage(), ex);
+        }
     }
 
     @Transactional
@@ -161,6 +208,7 @@ public class PagoService {
         }
 
         pago.setEstadoPago(EstadoPago.ANULADO);
+        pago.setVentaIdActiva(null);
         pago.setFechaAnulacion(LocalDateTime.now());
         pago.setMotivoAnulacion(request.getMotivo().trim());
 
@@ -177,6 +225,18 @@ public class PagoService {
         }
 
         log.info("Pago #{} anulado con éxito por motivo: {}", id, request.getMotivo());
+
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("pagoId", pagoActualizado.getId());
+        payload.put("ventaId", pagoActualizado.getVentaId());
+        payload.put("numeroComprobante", pagoActualizado.getNumeroComprobante());
+        payload.put("clienteRut", pagoActualizado.getClienteRut());
+        payload.put("clienteNombre", pagoActualizado.getClienteNombre());
+        payload.put("monto", pagoActualizado.getMonto());
+        payload.put("motivoAnulacion", pagoActualizado.getMotivoAnulacion());
+        payload.put("fechaAnulacion", pagoActualizado.getFechaAnulacion() != null ? pagoActualizado.getFechaAnulacion().toString() : LocalDateTime.now().toString());
+        sqsEventPublisher.publicarEvento("PAGO_ANULADO", payload);
+
         return pagoMapper.toResponse(pagoActualizado);
     }
 

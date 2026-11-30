@@ -26,6 +26,9 @@ public class Pago {
     @Column(name = "venta_id", nullable = false)
     private Long ventaId;
 
+    @Column(name = "venta_id_activa", unique = true)
+    private Long ventaIdActiva;
+
     @Column(name = "cliente_rut", nullable = false, length = 12)
     private String clienteRut;
 
