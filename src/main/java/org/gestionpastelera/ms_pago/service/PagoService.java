@@ -5,6 +5,7 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.gestionpastelera.ms_pago.client.VentaClient;
 import org.gestionpastelera.ms_pago.client.dto.ActualizarEstadoVentaClientRequest;
+import org.gestionpastelera.ms_pago.client.dto.DetalleVentaClientResponse;
 import org.gestionpastelera.ms_pago.client.dto.VentaClientResponse;
 import org.gestionpastelera.ms_pago.dto.request.AnularPagoRequest;
 import org.gestionpastelera.ms_pago.dto.request.PagoRequest;
@@ -165,20 +166,38 @@ public class PagoService {
         log.info("Pago #{} registrado exitosamente para la venta #{} con comprobante {}",
                 pagoResponse.getId(), request.getVentaId(), pagoResponse.getNumeroComprobante());
 
+        List<Map<String, Object>> itemsResumen = new ArrayList<>();
+        if (venta.getItems() != null) {
+            for (DetalleVentaClientResponse det : venta.getItems()) {
+                Map<String, Object> itemMap = new LinkedHashMap<>();
+                itemMap.put("codigoPastel", det.getCodigoPastel());
+                itemMap.put("nombrePastel", det.getNombrePastel());
+                itemMap.put("cantidad", det.getCantidad());
+                itemMap.put("precioUnitario", det.getPrecioUnitario());
+                itemMap.put("subtotal", det.getSubtotal());
+                itemsResumen.add(itemMap);
+            }
+        }
+
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("pagoId", pagoResponse.getId());
         payload.put("ventaId", pagoResponse.getVentaId());
         payload.put("numeroComprobante", pagoResponse.getNumeroComprobante());
         payload.put("clienteRut", pagoResponse.getClienteRut());
         payload.put("clienteNombre", pagoResponse.getClienteNombre());
+        payload.put("vendedorRut", venta.getVendedorRut() != null ? venta.getVendedorRut() : "SISTEMA");
+        payload.put("cajeroRut", cajeroRut);
+        payload.put("totalVenta", venta.getTotalVenta());
         payload.put("monto", pagoResponse.getMonto());
         payload.put("metodoPago", pagoResponse.getMetodoPago() != null ? pagoResponse.getMetodoPago().name() : "");
-        payload.put("cajeroRut", cajeroRut);
+        payload.put("fechaVenta", venta.getFechaVenta() != null ? venta.getFechaVenta().toString() : "");
         payload.put("fechaPago", pagoResponse.getFechaPago() != null ? pagoResponse.getFechaPago().toString() : LocalDateTime.now().toString());
+        payload.put("cantidadItems", itemsResumen.size());
+        payload.put("items", itemsResumen);
         if (pagoResponse.getNotas() != null) {
             payload.put("notas", pagoResponse.getNotas());
         }
-        sqsEventPublisher.publicarEvento("PAGO_COMPLETADO", payload);
+        sqsEventPublisher.publicarEvento("VENTA_PAGADA", payload);
 
         return pagoResponse;
     }
@@ -225,17 +244,6 @@ public class PagoService {
         }
 
         log.info("Pago #{} anulado con éxito por motivo: {}", id, request.getMotivo());
-
-        Map<String, Object> payload = new LinkedHashMap<>();
-        payload.put("pagoId", pagoActualizado.getId());
-        payload.put("ventaId", pagoActualizado.getVentaId());
-        payload.put("numeroComprobante", pagoActualizado.getNumeroComprobante());
-        payload.put("clienteRut", pagoActualizado.getClienteRut());
-        payload.put("clienteNombre", pagoActualizado.getClienteNombre());
-        payload.put("monto", pagoActualizado.getMonto());
-        payload.put("motivoAnulacion", pagoActualizado.getMotivoAnulacion());
-        payload.put("fechaAnulacion", pagoActualizado.getFechaAnulacion() != null ? pagoActualizado.getFechaAnulacion().toString() : LocalDateTime.now().toString());
-        sqsEventPublisher.publicarEvento("PAGO_ANULADO", payload);
 
         return pagoMapper.toResponse(pagoActualizado);
     }
